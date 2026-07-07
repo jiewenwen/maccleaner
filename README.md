@@ -1,6 +1,4 @@
-# Mac Dev Cleaner
-
-> 一款保守、友好的 macOS 开发者清理脚本
+# Mac Dev CleanerS
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS-lightgrey.svg)](https://github.com)
