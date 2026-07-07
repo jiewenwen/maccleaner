@@ -1,0 +1,1323 @@
+#!/bin/zsh
+#===============================================================================
+# mac-dev-clean.zsh — macOS 开发者清理脚本
+#===============================================================================
+#
+# 功能概述：
+#   一款面向 macOS 开发者的交互式磁盘清理工具，支持多种开发环境的缓存和
+#   临时文件清理，包括 Xcode、Homebrew、Docker、Node.js、Swift/iOS、
+#   Python、Ruby、Java/Android 等。
+#
+# 设计原则：
+#   1. 零 sudo：所有操作均在用户权限下完成，不触碰系统文件。
+#   2. 默认保守：不自动删除个人文件（如 Downloads、Documents 等）。
+#   3. 高风险二次确认：对于不可逆操作（如删除 Archives、Docker volumes、
+#      node_modules、Maven 仓库等），需要用户手动输入确认短语。
+#   4. 交互式操作：所有清理动作在执行前都会询问用户。
+#   5. 完整日志：所有命令及其输出均记录到 ~/Library/Logs/ 下的日志文件。
+#   6. dry-run 支持：可通过 --dry-run 参数预览将要执行的命令而不实际执行。
+#   7. 路径安全检查：内置危险路径黑名单，防止误删系统关键目录。
+#
+# 用法：
+#   zsh mac-dev-clean.zsh              # 交互式菜单模式
+#   zsh mac-dev-clean.zsh --dry-run    # 预览模式（只显示命令，不执行）
+#   zsh mac-dev-clean.zsh --help       # 显示帮助信息
+#
+# 兼容性：macOS 10.15+，需要 zsh 5.0+
+#===============================================================================
+
+# ---- 初始化运行环境 ----
+# emulate -R zsh：以 zsh 原生模式运行，避免受用户环境别名/函数干扰
+emulate -R zsh
+# NO_NOMATCH：当 glob 匹配不到文件时，保留原始模式字符串而不是报错
+setopt NO_NOMATCH
+
+# ---- 脚本元信息 ----
+APP_NAME="Mac Dev Cleaner"
+VERSION="1.0.0"
+
+# ---- 日志配置 ----
+# 所有日志文件存放在 ~/Library/Logs/ 下，按时间戳命名
+LOG_DIR="$HOME/Library/Logs"
+TIMESTAMP="$(date +"%Y%m%d-%H%M%S")"
+LOG_FILE="$LOG_DIR/mac-dev-clean-$TIMESTAMP.log"
+
+# ---- dry-run 模式开关 ----
+# 0 = 正常模式（实际执行删除）
+# 1 = dry-run 模式（只打印命令，不执行任何修改操作）
+DRY_RUN=0
+
+#===============================================================================
+# 工具函数：命令检测
+#===============================================================================
+
+# has_cmd <命令名> — 检测系统中是否存在某个命令
+# 返回 0 表示存在，返回 1 表示不存在
+# 用法：if has_cmd brew; then ... fi
+has_cmd() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+#===============================================================================
+# 终端颜色初始化
+#===============================================================================
+# 仅在标准输出是终端（-t 1）且 tput 可用时才启用颜色
+# 如果输出被重定向到文件或管道，则禁用颜色，避免输出乱码
+if [[ -t 1 ]] && has_cmd tput; then
+  BOLD="$(tput bold 2>/dev/null)"         # 粗体
+  RESET="$(tput sgr0 2>/dev/null)"        # 重置所有样式
+  GREEN="$(tput setaf 2 2>/dev/null)"     # 绿色（成功）
+  YELLOW="$(tput setaf 3 2>/dev/null)"    # 黄色（警告）
+  RED="$(tput setaf 1 2>/dev/null)"       # 红色（错误）
+  BLUE="$(tput setaf 4 2>/dev/null)"      # 蓝色（信息）
+else
+  BOLD=""; RESET=""; GREEN=""; YELLOW=""; RED=""; BLUE=""
+fi
+
+# ---- 确保日志目录存在，并初始化空日志文件 ----
+mkdir -p "$LOG_DIR" 2>/dev/null
+: > "$LOG_FILE" 2>/dev/null
+
+#===============================================================================
+# 输出格式化函数
+#===============================================================================
+# 这些函数封装了带颜色/图标的输出，使脚本输出整洁且可读
+
+# line — 打印一条分隔线
+line() { print -r -- "────────────────────────────────────────"; }
+
+# info — 蓝色 ℹ 图标，用于一般信息提示
+info() { print -r -- "${BLUE}ℹ${RESET} $*"; }
+
+# ok — 绿色 ✓ 图标，用于操作成功的反馈
+ok() { print -r -- "${GREEN}✓${RESET} $*"; }
+
+# warn — 黄色 ⚠ 图标，用于警告信息
+warn() { print -r -- "${YELLOW}⚠${RESET} $*"; }
+
+# err — 红色 ✗ 图标，用于错误信息
+
+err() { print -r -- "${RED}✗${RESET} $*"; }
+
+# muted — 缩进灰色文字，用于辅助说明
+muted() { print -r -- "  $*"; }
+
+# section — 打印带分隔线的章节标题
+section() {
+  print ""
+  line
+  print -r -- "${BOLD}$*${RESET}"
+  line
+}
+
+#===============================================================================
+# 用户交互函数
+#===============================================================================
+
+# pause_enter — 暂停并等待用户按回车键继续
+# 在每个菜单操作执行完毕后调用，让用户有时间查看输出结果
+pause_enter() {
+  local dummy
+  print ""
+  read "dummy?按回车继续..."
+}
+
+# ask_yes — 显示 yes/no 提示并读取用户输入
+# 参数：
+#   $1 - 提示文本
+#   $2 - 默认值（可选，默认 "n"）
+# 返回 0 表示用户选择 yes，返回 1 表示 no
+# 支持中英文输入：y/yes/是/好/好的 均视为 yes
+ask_yes() {
+  local prompt="$1"
+  local default="${2:-n}"
+  local suffix answer
+
+  # 根据默认值决定显示的提示后缀
+  if [[ "$default" == "y" ]]; then
+    suffix="Y/n"
+  else
+    suffix="y/N"
+  fi
+
+  while true; do
+    read "answer?$prompt [$suffix] "
+    answer="${answer:-$default}"
+    case "${answer:l}" in
+      y|yes|是|好|好的) return 0 ;;
+      n|no|否|不|不用) return 1 ;;
+      *) warn "请输入 y 或 n。" ;;
+    esac
+  done
+}
+
+# ask_type_to_confirm — 高风险操作的二次确认
+# 要求用户手动输入指定的确认短语（如 "DELETE ARCHIVES"）
+# 防止用户习惯性按 y 导致误删重要数据
+# 参数：
+#   $1 - 需要用户输入的确认短语
+#   $2 - 警告提示文本
+# 返回 0 表示输入匹配，返回 1 表示不匹配
+ask_type_to_confirm() {
+  local phrase="$1"
+  local prompt="$2"
+  local answer
+  warn "$prompt"
+  read "answer?请输入 '$phrase' 继续："
+  [[ "$answer" == "$phrase" ]]
+}
+
+# expand_user_path — 展开路径中的波浪号（~）
+# 将 ~ 和 ~/xxx 转换为绝对路径，用于用户输入的路径解析
+# 参数：$1 - 可能包含 ~ 的路径字符串
+expand_user_path() {
+  local p="$1"
+  case "$p" in
+    "~") print -r -- "$HOME" ;;
+    "~/"*) print -r -- "$HOME/${p#\~/}" ;;
+    *) print -r -- "$p" ;;
+  esac
+}
+
+#===============================================================================
+# 路径安全守卫
+#===============================================================================
+# 为防止误删系统关键目录，脚本内置了危险路径黑名单。
+# 任何删除操作在真正执行前都会经过 guard_path 检查。
+
+# is_dangerous_path — 判断给定路径是否属于系统关键目录
+# 参数：$1 - 要检查的路径（自动解析为绝对路径并去除末尾斜杠）
+# 返回 0 表示危险（禁止操作），返回 1 表示安全（允许操作）
+# 黑名单包括：根目录、用户主目录、/Users、/Library、/System、
+#   /Applications、/private、/var、/usr、/bin、/sbin、/opt
+is_dangerous_path() {
+  local p="${1:A}"    # :A 修饰符将路径解析为绝对路径
+  p="${p%/}"           # 去除末尾斜杠，统一比较格式
+
+  # 空路径视为危险
+  [[ -z "$p" ]] && return 0
+  # 以下是系统关键目录黑名单
+  [[ "$p" == "/" ]] && return 0
+  [[ "$p" == "$HOME" ]] && return 0
+  [[ "$p" == "/Users" ]] && return 0
+  [[ "$p" == "/Library" ]] && return 0
+  [[ "$p" == "/System" ]] && return 0
+  [[ "$p" == "/Applications" ]] && return 0
+  [[ "$p" == "/private" ]] && return 0
+  [[ "$p" == "/var" ]] && return 0
+  [[ "$p" == "/usr" ]] && return 0
+  [[ "$p" == "/bin" ]] && return 0
+  [[ "$p" == "/sbin" ]] && return 0
+  [[ "$p" == "/opt" ]] && return 0
+
+  return 1
+}
+
+# guard_path — 路径安全守卫，在删除操作前调用
+# 如果路径在黑名单中，打印错误并拒绝操作
+# 参数：$1 - 要检查的路径
+# 返回 0 表示安全，返回 1 表示已拒绝
+guard_path() {
+  local p="$1"
+  if is_dangerous_path "$p"; then
+    err "拒绝操作危险路径：$p"
+    return 1
+  fi
+  return 0
+}
+
+#===============================================================================
+# 命令执行与日志记录
+#===============================================================================
+
+# run_cmd — 执行命令并记录到日志
+# 所有通过此函数执行的命令都会：
+#   1. 在终端打印命令本身
+#   2. 将命令和输出追加到日志文件
+#   3. 在 dry-run 模式下只预览不执行
+#   4. 执行完毕后报告成功或失败状态
+# 参数：$@ - 要执行的命令及其参数
+# 返回：命令的真实退出码
+run_cmd() {
+  print -r -- "→ $*" | tee -a "$LOG_FILE"
+
+  if (( DRY_RUN )); then
+    muted "dry-run：仅预览，不执行。"
+    return 0
+  fi
+
+  # 执行命令，stdout 和 stderr 合并后同时输出到终端和日志
+  "$@" 2>&1 | tee -a "$LOG_FILE"
+  # 使用 pipestatus 获取管道中第一个命令（即实际命令）的退出码
+  local status=${pipestatus[1]}
+
+  if (( status == 0 )); then
+    ok "完成"
+  else
+    warn "命令返回非 0 状态：$status"
+  fi
+  return $status
+}
+
+# show_disk_space — 显示当前磁盘使用情况
+# 使用 df -h 查看根分区的可用空间
+show_disk_space() {
+  section "磁盘空间"
+  df -h / | tee -a "$LOG_FILE"
+}
+
+# print_size — 打印指定路径的磁盘占用大小
+# 参数：
+#   $1 - 文件或目录路径
+#   $2 - 显示标签
+# 如果路径不存在则提示"不存在"，如果无法读取大小则提示"无法读取"
+print_size() {
+  local path="$1"
+  local label="$2"
+  local size
+
+  if [[ -e "$path" || -L "$path" ]]; then
+    # du -sh 计算路径的总大小，awk 只取第一列（大小数值）
+    size="$(du -sh "$path" 2>/dev/null | awk '{print $1}')"
+    [[ -z "$size" ]] && size="无法读取"
+    muted "$label: $size"
+    muted "路径: $path"
+  else
+    muted "$label: 不存在"
+    muted "路径: $path"
+  fi
+}
+
+#===============================================================================
+# 删除操作函数（按交互级别分层）
+#===============================================================================
+# 脚本提供四个层级的删除函数，从最宽松到最严格：
+#   remove_path_noask          — 直接删除（无确认），内部使用
+#   remove_dir_contents_noask  — 删除目录内容（无确认），内部使用
+#   remove_path_interactive    — 带 yes/no 确认的路径删除
+#   remove_dir_contents_interactive — 带 yes/no 确认的目录内容清理
+# 所有删除函数都会先经过 guard_path 安全检查。
+
+# remove_path_noask — 直接删除指定路径（文件/目录/符号链接）
+# 不询问用户，用于已经过确认的内部调用
+# 参数：
+#   $1 - 要删除的路径
+#   $2 - 显示标签（可选，默认使用路径本身）
+remove_path_noask() {
+  local path="$1"
+  local label="${2:-$1}"
+
+  # 路径不存在则跳过
+  if [[ ! -e "$path" && ! -L "$path" ]]; then
+    muted "$label 不存在，跳过。"
+    return 0
+  fi
+
+  # 安全检查：确保不是系统关键目录
+  guard_path "$path" || return 1
+  print_size "$path" "$label"
+  run_cmd rm -rf "$path"
+}
+
+# remove_dir_contents_noask — 删除目录下的所有内容，但保留目录本身
+# 不询问用户，用于已经过确认的内部调用
+# 参数：
+#   $1 - 目标目录路径
+#   $2 - 显示标签（可选）
+# 实现：使用 find -mindepth 1 -maxdepth 1 只匹配一级子项
+remove_dir_contents_noask() {
+  local dir="$1"
+  local label="${2:-$1}"
+
+  if [[ ! -d "$dir" ]]; then
+    muted "$label 不存在，跳过。"
+    return 0
+  fi
+
+  guard_path "$dir" || return 1
+  print_size "$dir" "$label"
+  # -mindepth 1 跳过目录自身，-maxdepth 1 只处理直接子项
+  run_cmd find "$dir" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+}
+
+# remove_dir_contents_interactive — 交互式清理目录内容
+# 先显示大小，询问用户确认后再执行
+# 参数：
+#   $1 - 目标目录路径
+#   $2 - 显示标签
+#   $3 - 默认选择（可选，默认 "n"）
+remove_dir_contents_interactive() {
+  local dir="$1"
+  local label="$2"
+  local default="${3:-n}"
+
+  if [[ ! -d "$dir" ]]; then
+    muted "$label 不存在，跳过。"
+    return 0
+  fi
+
+  print_size "$dir" "$label"
+  if ask_yes "清理 $label？" "$default"; then
+    remove_dir_contents_noask "$dir" "$label"
+  else
+    muted "跳过 $label。"
+  fi
+}
+
+# remove_path_interactive — 交互式删除路径
+# 先显示大小，询问用户确认后再执行
+# 参数：
+#   $1 - 要删除的路径
+#   $2 - 显示标签
+#   $3 - 默认选择（可选，默认 "n"）
+remove_path_interactive() {
+  local path="$1"
+  local label="$2"
+  local default="${3:-n}"
+
+  if [[ ! -e "$path" && ! -L "$path" ]]; then
+    muted "$label 不存在，跳过。"
+    return 0
+  fi
+
+  print_size "$path" "$label"
+  if ask_yes "删除 $label？" "$default"; then
+    remove_path_noask "$path" "$label"
+  else
+    muted "跳过 $label。"
+  fi
+}
+
+#===============================================================================
+# 清理功能模块
+#===============================================================================
+
+#===============================================================================
+# 1. safe_quick_cleanup — 快速安全清理（推荐新手使用）
+#===============================================================================
+# 一键执行所有低风险清理操作，包括：
+#   - Xcode DerivedData 和 ModuleCache（可重新生成）
+#   - 不可用的 iOS 模拟器
+#   - Homebrew 过期包和孤立依赖
+#   - npm/pnpm/yarn 包管理器缓存
+#   - SwiftPM 缓存
+#   - 可选：Docker build cache
+# 不会触碰：Docker volumes、Xcode Archives、Downloads、个人文件
+safe_quick_cleanup() {
+  section "快速安全清理"
+  info "将清理：Xcode DerivedData、Xcode ModuleCache、不可用模拟器、Homebrew 旧包、常见包管理器缓存。"
+  info "不会清理：Docker volumes、Xcode Archives、Downloads、Application Support、项目源码。"
+
+  if ! ask_yes "开始快速安全清理？" "y"; then
+    return 0
+  fi
+
+  # Xcode DerivedData：编译中间产物，删除后下次构建会自动重新生成
+  remove_dir_contents_noask "$HOME/Library/Developer/Xcode/DerivedData" "Xcode DerivedData"
+  # Xcode ModuleCache：Swift/ObjC 模块缓存，可安全删除
+  remove_path_noask "$HOME/Library/Developer/Xcode/ModuleCache.noindex" "Xcode ModuleCache.noindex"
+
+  # 删除已卸载的模拟器运行时对应的不可用设备
+  if has_cmd xcrun; then
+    run_cmd xcrun simctl delete unavailable
+  else
+    muted "未找到 xcrun，跳过模拟器清理。"
+  fi
+
+  # Homebrew：清理旧版本公式和自动移除孤立依赖
+  if has_cmd brew; then
+    run_cmd brew cleanup -s    # -s 更彻底地清理，包括清理缓存
+    run_cmd brew autoremove     # 移除不再被依赖的包
+  else
+    muted "未找到 Homebrew，跳过 brew 清理。"
+  fi
+
+  # Node.js 生态：各包管理器的缓存验证/清理
+  if has_cmd npm; then
+    run_cmd npm cache verify
+  else
+    muted "未找到 npm，跳过 npm cache verify。"
+  fi
+
+  if has_cmd pnpm; then
+    run_cmd pnpm store prune     # 清理 pnpm 全局存储中不再引用的包
+  else
+    muted "未找到 pnpm，跳过 pnpm store prune。"
+  fi
+
+  if has_cmd yarn; then
+    run_cmd yarn cache clean
+  else
+    muted "未找到 yarn，跳过 yarn cache clean。"
+  fi
+
+  # Swift Package Manager 缓存
+  remove_path_noask "$HOME/Library/Caches/org.swift.swiftpm" "SwiftPM cache"
+  remove_path_noask "$HOME/Library/org.swift.swiftpm/cache" "SwiftPM repository cache"
+
+  # Docker build cache（可选，因为会影响下次构建速度）
+  if has_cmd docker; then
+    if ask_yes "顺便清理 Docker build cache？这通常安全，但下次构建会变慢。" "n"; then
+      run_cmd docker builder prune -f
+    fi
+  fi
+}
+
+#===============================================================================
+# clean_xcode_archives — Xcode Archives 归档清理（高风险）
+#===============================================================================
+# Archives 是 Xcode 打包时生成的 .xcarchive 文件，包含 dSYM 符号文件。
+# 删除旧归档可能导致无法对线上版本的 crash 日志进行符号化。
+# 此函数支持按天数过滤，只删除早于指定天数的归档。
+clean_xcode_archives() {
+  local archives="$HOME/Library/Developer/Xcode/Archives"
+  local days answer
+  local -a candidates    # 存储符合条件的归档路径
+
+  if [[ ! -d "$archives" ]]; then
+    muted "Xcode Archives 不存在，跳过。"
+    return 0
+  fi
+
+  print_size "$archives" "Xcode Archives"
+  warn "Archives 可能包含线上版本的 dSYM。删除后，旧 crash 可能不方便符号化。"
+
+  if ! ask_yes "只删除早于指定天数的 .xcarchive？" "n"; then
+    muted "跳过 Xcode Archives。"
+    return 0
+  fi
+
+  # 让用户指定保留天数，默认 90 天
+  read "days?保留最近多少天的 Archives？[90] "
+  days="${days:-90}"
+
+  # 验证输入是否为纯数字
+  if [[ ! "$days" =~ '^[0-9]+$' ]]; then
+    warn "天数必须是数字，已跳过。"
+    return 1
+  fi
+
+  # 使用 find 查找早于指定天数的 .xcarchive 目录
+  # -mtime +N 表示修改时间早于 N 天前
+  # -prune 阻止 find 递归进入 .xcarchive 内部
+  while IFS= read -r answer; do
+    candidates+=("$answer")
+  done < <(find "$archives" -type d -name "*.xcarchive" -mtime +"$days" -prune -print 2>/dev/null)
+
+  if (( ${#candidates[@]} == 0 )); then
+    ok "没有找到早于 $days 天的 .xcarchive。"
+    return 0
+  fi
+
+  # 列出将要删除的归档，让用户确认
+  warn "将删除以下归档："
+  for answer in "${candidates[@]}"; do
+    muted "$answer"
+  done
+
+  # 高风险操作：要求用户输入确认短语
+  if ask_type_to_confirm "DELETE ARCHIVES" "这是不可逆删除。"; then
+    for answer in "${candidates[@]}"; do
+      remove_path_noask "$answer" "Xcode Archive"
+    done
+  else
+    muted "确认文字不匹配，跳过 Archives。"
+  fi
+}
+
+#===============================================================================
+# 2. clean_xcode — Xcode / Simulator 完整清理菜单
+#===============================================================================
+# 提供 Xcode 开发环境相关的所有清理选项：
+#   - DerivedData（编译产物）
+#   - ModuleCache（模块缓存）
+#   - 不可用模拟器设备
+#   - 擦除所有模拟器内容（高风险，需二次确认）
+#   - Archives 归档清理（高风险，需二次确认）
+clean_xcode() {
+  section "Xcode / Simulator 清理"
+
+  # DerivedData：Xcode 编译中间文件，默认建议清理
+  remove_dir_contents_interactive "$HOME/Library/Developer/Xcode/DerivedData" "Xcode DerivedData" "y"
+  # ModuleCache.noindex：Swift/ObjC 模块预编译缓存
+  remove_path_interactive "$HOME/Library/Developer/Xcode/ModuleCache.noindex" "Xcode ModuleCache.noindex" "y"
+
+  # 删除不可用的模拟器（已卸载对应运行时的设备定义）
+  if has_cmd xcrun; then
+    if ask_yes "删除不可用的 iOS Simulator 设备？" "y"; then
+      run_cmd xcrun simctl delete unavailable
+    fi
+  else
+    muted "未找到 xcrun，跳过 Simulator 清理。"
+  fi
+
+  # CoreSimulator 目录包含所有模拟器数据和镜像
+  print_size "$HOME/Library/Developer/CoreSimulator" "CoreSimulator 总目录"
+  warn "脚本不会默认擦除所有模拟器数据，因为里面可能有 App 沙盒、登录态、测试数据。"
+  if has_cmd xcrun && ask_yes "需要擦除所有模拟器内容吗？" "n"; then
+    # 高风险操作，需二次输入确认
+    if ask_type_to_confirm "ERASE SIMULATORS" "如确实想擦除所有模拟器内容，可继续。"; then
+      run_cmd xcrun simctl erase all
+    else
+      muted "确认文字不匹配，跳过擦除所有模拟器。"
+    fi
+  else
+    muted "跳过擦除所有模拟器。"
+  fi
+
+  # 清理 Xcode Archives
+  clean_xcode_archives
+}
+
+#===============================================================================
+# 3. clean_homebrew — Homebrew 包管理器清理
+#===============================================================================
+# 提供 Homebrew 常规维护操作：
+#   - brew cleanup -s：清理所有 formulae 的旧版本及缓存
+#   - brew autoremove：移除不再被依赖的包
+#   - brew doctor：检查 Homebrew 配置问题（只读，不做修改）
+clean_homebrew() {
+  section "Homebrew 清理"
+
+  if ! has_cmd brew; then
+    warn "未找到 brew。"
+    return 0
+  fi
+
+  # 获取并显示 Homebrew 缓存目录大小
+  local cache_path
+  cache_path="$(brew --cache 2>/dev/null)"
+  [[ -n "$cache_path" ]] && print_size "$cache_path" "Homebrew cache"
+
+  # cleanup -s：-s 选项会同时清理缓存文件，比默认更彻底
+  if ask_yes "执行 brew cleanup -s？" "y"; then
+    run_cmd brew cleanup -s
+  fi
+
+  if ask_yes "执行 brew autoremove？" "y"; then
+    run_cmd brew autoremove
+  fi
+
+  # brew doctor 只做诊断，不做任何修改，默认不运行
+  if ask_yes "执行 brew doctor？这只做检查，不清理。" "n"; then
+    run_cmd brew doctor
+  fi
+}
+
+#===============================================================================
+# 4. clean_docker — Docker 清理菜单
+#===============================================================================
+# 按风险从低到高提供 Docker 清理选项：
+#   - Build cache 清理（低风险，影响下次构建速度）
+#   - system prune -f（中风险，清理停止容器、未用网络、悬空镜像）
+#   - system prune -a -f（中高风险，清理所有未使用的镜像）
+#   - system prune -a --volumes -f（高风险，含 volumes，需二次确认）
+# 每次操作前后都执行 docker system df 显示占用变化
+clean_docker() {
+  section "Docker 清理"
+
+  if ! has_cmd docker; then
+    warn "未找到 docker。"
+    return 0
+  fi
+
+  # 显示清理前的 Docker 磁盘占用概览
+  run_cmd docker system df
+
+  # 第一级：清理 build cache
+  if ask_yes "清理 Docker build cache？" "y"; then
+    run_cmd docker builder prune -f
+  fi
+
+  # 第二级：清理停止的容器、未使用的网络、悬空镜像（dangling images）
+  # 不含 volumes，相对安全
+  if ask_yes "清理停止容器、未使用网络、悬空镜像和 build cache？不含 volumes。" "n"; then
+    run_cmd docker system prune -f
+  fi
+
+  # 第三级：清理所有未被任何容器引用的镜像（包括非悬空镜像）
+  # 相当于 docker system prune -a
+  if ask_yes "清理所有未被容器使用的镜像？相当于 docker system prune -a，不含 volumes。" "n"; then
+    run_cmd docker system prune -a -f
+  fi
+
+  # 第四级（高风险）：清理 Docker volumes
+  # Volumes 可能包含数据库、缓存等重要开发数据
+  warn "Docker volumes 常保存数据库、Redis、MinIO、Elasticsearch 等开发数据。"
+  if ask_yes "需要清理 Docker volumes 吗？" "n"; then
+    if ask_type_to_confirm "DELETE DOCKER VOLUMES" "只有确认这些数据都可以丢，才建议继续。"; then
+      run_cmd docker system prune -a --volumes -f
+    else
+      muted "确认文字不匹配，跳过 Docker volumes。"
+    fi
+  else
+    muted "跳过 Docker volumes。"
+  fi
+
+  # 显示清理后的占用情况
+  run_cmd docker system df
+}
+
+#===============================================================================
+# scan_and_clean_node_modules — 递归扫描并清理 node_modules 目录
+#===============================================================================
+# 在用户指定的项目目录中递归查找所有 node_modules 目录。
+# 由于 node_modules 体积庞大且可通过包管理器重新安装，删除它们
+# 是释放空间的高效手段。但删除后需要重新 install，请注意。
+# 用户可自定义扫描路径，默认扫描 ~/Code ~/Projects ~/Developer ~/Workspace 和当前目录。
+scan_and_clean_node_modules() {
+  section "扫描 node_modules"
+
+  local input token root path count
+  local -a roots found
+
+  # 让用户指定扫描目录，使用空格分隔
+  read "input?扫描哪些目录？用空格分隔 [~/Code ~/Projects ~/Developer ~/Workspace 当前目录] "
+  input="${input:-~/Code ~/Projects ~/Developer ~/Workspace $PWD}"
+
+  # ${(z)input} 按 shell 分词规则拆分输入，支持带引号的路径
+  for token in ${(z)input}; do
+    root="$(expand_user_path "$token")"
+    if [[ -d "$root" ]]; then
+      roots+=("$root")
+    fi
+  done
+
+  if (( ${#roots[@]} == 0 )); then
+    warn "没有可扫描的目录。"
+    return 0
+  fi
+
+  info "开始扫描，目录较多时可能需要一会儿。"
+  # 在每个根目录中查找 node_modules，-prune 避免递归进入已找到的 node_modules
+  for root in "${roots[@]}"; do
+    muted "扫描：$root"
+    while IFS= read -r path; do
+      found+=("$path")
+    done < <(find "$root" -name node_modules -type d -prune -print 2>/dev/null)
+  done
+
+  if (( ${#found[@]} == 0 )); then
+    ok "没有找到 node_modules。"
+    return 0
+  fi
+
+  # 列出前 40 个 node_modules 及其大小，避免输出过多
+  warn "找到 ${#found[@]} 个 node_modules。前 40 个如下："
+  count=0
+  for path in "${found[@]}"; do
+    count=$((count + 1))
+    [[ $count -gt 40 ]] && { muted "... 还有更多未显示"; break; }
+    du -sh "$path" 2>/dev/null | sed 's/^/  /'
+  done
+
+  # 高风险操作：需输入确认短语
+  warn "删除 node_modules 后，需要在项目里重新 npm install / pnpm install / yarn install。"
+  if ask_type_to_confirm "DELETE NODE_MODULES" "确认要删除本次扫描到的所有 node_modules？"; then
+    for path in "${found[@]}"; do
+      remove_path_noask "$path" "node_modules"
+    done
+  else
+    muted "跳过删除 node_modules。"
+  fi
+}
+
+#===============================================================================
+# 5. clean_node — Node.js / 前端生态清理
+#===============================================================================
+# 支持 npm、pnpm、yarn 三种包管理器的缓存清理。
+# 缓存验证/清理通常安全，强制清空缓存需谨慎（默认不执行）。
+# 提供 node_modules 扫描作为可选的高风险清理项。
+clean_node() {
+  section "Node / 前端清理"
+
+  # npm：验证缓存完整性（比直接清空更温和）
+  if has_cmd npm; then
+    if ask_yes "执行 npm cache verify？" "y"; then
+      run_cmd npm cache verify
+    fi
+    # npm cache clean --force 是强制清空，默认不执行
+    if ask_yes "强制清空 npm cache？通常不必做，除非缓存异常或特别占空间。" "n"; then
+      run_cmd npm cache clean --force
+    fi
+  else
+    muted "未找到 npm。"
+  fi
+
+  # pnpm：清理全局 store 中不再被任何项目引用的包
+  if has_cmd pnpm; then
+    if ask_yes "执行 pnpm store prune？" "y"; then
+      run_cmd pnpm store prune
+    fi
+  else
+    muted "未找到 pnpm。"
+  fi
+
+  # yarn：清理全局缓存目录
+  if has_cmd yarn; then
+    if ask_yes "执行 yarn cache clean？" "y"; then
+      run_cmd yarn cache clean
+    fi
+  else
+    muted "未找到 yarn。"
+  fi
+
+  # 可选：扫描并删除项目中的 node_modules（高风险）
+  if ask_yes "扫描并选择性删除旧项目里的 node_modules？" "n"; then
+    scan_and_clean_node_modules
+  fi
+}
+
+#===============================================================================
+# 6. clean_swift_ios_deps — Swift / iOS 依赖缓存清理
+#===============================================================================
+# 清理 Swift Package Manager、CocoaPods、Carthage 的缓存。
+# 注意：SwiftPM `.build` 目录不在缓存路径中，而是在各项目的根目录下，
+# 因此需要通过扫描功能查找。
+clean_swift_ios_deps() {
+  section "Swift / iOS 依赖缓存清理"
+
+  # SwiftPM 全局缓存目录
+  remove_path_interactive "$HOME/Library/Caches/org.swift.swiftpm" "SwiftPM cache" "y"
+  remove_path_interactive "$HOME/Library/org.swift.swiftpm/cache" "SwiftPM repository cache" "y"
+
+  # CocoaPods 缓存清理
+  if has_cmd pod; then
+    if ask_yes "执行 pod cache clean --all？" "n"; then
+      run_cmd pod cache clean --all
+    fi
+  else
+    muted "未找到 pod。"
+  fi
+
+  # CocoaPods 和 Carthage 的缓存目录
+  remove_path_interactive "$HOME/Library/Caches/CocoaPods" "CocoaPods cache" "n"
+  remove_path_interactive "$HOME/Library/Caches/org.carthage.CarthageKit" "Carthage cache" "n"
+
+  # 扫描项目目录中的 .build 目录（SwiftPM 编译产物，可重新生成）
+  if ask_yes "扫描并删除项目内的 .build 目录？" "n"; then
+    scan_and_delete_named_dirs ".build" "SwiftPM .build"
+  fi
+}
+
+#===============================================================================
+# scan_and_delete_named_dirs — 通用目录扫描与删除函数
+#===============================================================================
+# 在用户指定的项目根目录中递归查找指定名称的目录（如 node_modules、.build 等），
+# 列出其大小后要求用户输入确认短语来删除。
+# 参数：
+#   $1 - 要查找的目录名（如 "node_modules"、".build"）
+#   $2 - 显示标签（如 "SwiftPM .build"）
+scan_and_delete_named_dirs() {
+  local dir_name="$1"
+  local label="$2"
+  local input token root path count
+  local -a roots found
+
+  read "input?扫描哪些目录？用空格分隔 [~/Code ~/Projects ~/Developer ~/Workspace 当前目录] "
+  input="${input:-~/Code ~/Projects ~/Developer ~/Workspace $PWD}"
+
+  for token in ${(z)input}; do
+    root="$(expand_user_path "$token")"
+    [[ -d "$root" ]] && roots+=("$root")
+  done
+
+  if (( ${#roots[@]} == 0 )); then
+    warn "没有可扫描的目录。"
+    return 0
+  fi
+
+  # 在指定的根目录中递归查找目标目录
+  for root in "${roots[@]}"; do
+    muted "扫描：$root"
+    while IFS= read -r path; do
+      found+=("$path")
+    done < <(find "$root" -name "$dir_name" -type d -prune -print 2>/dev/null)
+  done
+
+  if (( ${#found[@]} == 0 )); then
+    ok "没有找到 $label。"
+    return 0
+  fi
+
+  # 显示前 40 个找到的目录及其大小
+  warn "找到 ${#found[@]} 个 $label。前 40 个如下："
+  count=0
+  for path in "${found[@]}"; do
+    count=$((count + 1))
+    [[ $count -gt 40 ]] && { muted "... 还有更多未显示"; break; }
+    du -sh "$path" 2>/dev/null | sed 's/^/  /'
+  done
+
+  # 需要输入确认短语才能删除
+  if ask_type_to_confirm "DELETE $dir_name" "确认要删除本次扫描到的所有 $label？"; then
+    for path in "${found[@]}"; do
+      remove_path_noask "$path" "$label"
+    done
+  else
+    muted "跳过删除 $label。"
+  fi
+}
+
+#===============================================================================
+# 7. clean_python_ruby_java_android — Python/Ruby/Java/Android 清理
+#===============================================================================
+# 涵盖后端和移动端开发常用工具的缓存和依赖清理：
+#   - pip/pip3 cache purge
+#   - gem cleanup 及 gem cache 子目录清理
+#   - Gradle caches（Android/JVM 项目）
+#   - Maven local repository（~/.m2/repository，高风险）
+#   - Android SDK 目录（仅显示大小，不自动删除）
+clean_python_ruby_java_android() {
+  section "Python / Ruby / Java / Android 清理"
+
+  # Python：清理 pip 下载缓存
+  # 优先使用 pip3，其次 pip
+  if has_cmd pip3; then
+    if ask_yes "执行 pip3 cache purge？" "y"; then
+      run_cmd pip3 cache purge
+    fi
+  elif has_cmd pip; then
+    if ask_yes "执行 pip cache purge？" "y"; then
+      run_cmd pip cache purge
+    fi
+  else
+    muted "未找到 pip。"
+  fi
+
+  # Ruby：清理旧版本 gem 和缓存
+  if has_cmd gem; then
+    if ask_yes "执行 gem cleanup？" "n"; then
+      run_cmd gem cleanup
+    fi
+
+    # ~/.gem 是 Ruby gems 的用户安装目录
+    if [[ -d "$HOME/.gem" ]]; then
+      print_size "$HOME/.gem" "Ruby gems 用户目录"
+      info "脚本只会清理 ~/.gem 下名为 cache 的子目录内容，不会删除已安装 gem。"
+      if ask_yes "清理 Ruby gem cache 子目录？" "n"; then
+        local gem_cache_dir
+        while IFS= read -r gem_cache_dir; do
+          remove_dir_contents_noask "$gem_cache_dir" "Ruby gem cache"
+        done < <(find "$HOME/.gem" -type d -name cache -print 2>/dev/null)
+      fi
+    fi
+  else
+    muted "未找到 gem。"
+  fi
+
+  # Gradle caches：Android 和 JVM 项目的依赖缓存
+  print_size "$HOME/.gradle/caches" "Gradle caches"
+  warn "删除 Gradle caches 后，Android / JVM 项目会重新下载依赖。"
+  if ask_yes "删除 ~/.gradle/caches？" "n"; then
+    remove_path_noask "$HOME/.gradle/caches" "Gradle caches"
+  fi
+
+  # Maven local repository：Java 项目的本地依赖仓库
+  # 注意：本地 mvn install 的私有包也会被删除
+  print_size "$HOME/.m2/repository" "Maven local repository"
+  warn "删除 Maven local repository 后，Java 项目会重新下载依赖；本地 install 的私有包也可能被删。"
+  if ask_yes "需要删除 ~/.m2/repository 吗？" "n"; then
+    # 高风险操作，需二次输入确认
+    if ask_type_to_confirm "DELETE MAVEN REPO" "确认要删除 ~/.m2/repository？"; then
+      remove_path_noask "$HOME/.m2/repository" "Maven local repository"
+    else
+      muted "确认文字不匹配，跳过 Maven local repository。"
+    fi
+  else
+    muted "跳过 Maven local repository。"
+  fi
+
+  # Android：仅显示大小，不自动删除
+  # Android SDK system-images 和 AVD 最好通过 Android Studio 管理
+  print_size "$HOME/Library/Android" "Android 用户目录"
+  print_size "$HOME/.android" "Android dotfiles"
+  warn "Android SDK system-images / AVD 建议用 Android Studio 的 SDK Manager / Device Manager 删除。脚本不自动删除。"
+}
+
+#===============================================================================
+# 0. clean_messaging_apps — 微信 / Telegram 缓存清理
+#===============================================================================
+# 清理常见即时通讯应用的缓存文件，包括图片、视频、文件等缓存。
+# 不会删除聊天记录数据库，只清理可重新下载的缓存文件。
+# 支持 Mac App Store 版和官网下载版两种安装方式。
+clean_messaging_apps() {
+  section "微信 / Telegram 缓存清理"
+  warn "仅清理缓存文件（图片、视频缩略图等），不会删除聊天记录。"
+  warn "清理后的图片/视频/文件需重新从服务器下载。"
+
+  local found_wechat=0
+  local found_telegram=0
+
+  # ---- 微信（WeChat）----
+  # 微信在 macOS 上有两种安装方式，路径不同
+  local wechat_app_support="$HOME/Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat"
+  local wechat_cache="$HOME/Library/Containers/com.tencent.xinWeChat/Data/Library/Caches"
+
+  # 检查 Mac App Store 版本的微信
+  if [[ -d "$wechat_app_support" ]]; then
+    found_wechat=1
+    info "检测到微信（App Store 版）"
+
+    # 显示微信总占用
+    print_size "$HOME/Library/Containers/com.tencent.xinWeChat" "微信总占用"
+    print ""
+
+    # 清理 Caches 目录
+    if [[ -d "$wechat_cache" ]]; then
+      print_size "$wechat_cache" "微信 Caches"
+      if ask_yes "清理微信 Caches 目录内容？" "y"; then
+        remove_dir_contents_noask "$wechat_cache" "微信 Caches"
+      fi
+    fi
+
+    # 清理临时消息文件（图片、视频等）
+    # MessageTemp 目录存放聊天中的图片、视频等临时文件
+    local wechat_msg_temp
+    while IFS= read -r wechat_msg_temp; do
+      if [[ -d "$wechat_msg_temp" ]]; then
+        print_size "$wechat_msg_temp" "微信临时消息文件"
+        if ask_yes "清理此微信临时消息目录？" "n"; then
+          remove_dir_contents_noask "$wechat_msg_temp" "微信临时消息文件"
+        fi
+      fi
+    done < <(find "$wechat_app_support" -type d -name "MessageTemp" -maxdepth 5 2>/dev/null)
+
+    # 清理 Image 缓存目录（头像、缩略图等）
+    local wechat_img_cache
+    while IFS= read -r wechat_img_cache; do
+      if [[ -d "$wechat_img_cache" ]]; then
+        print_size "$wechat_img_cache" "微信图片缓存"
+        if ask_yes "清理此微信图片缓存目录？" "n"; then
+          remove_dir_contents_noask "$wechat_img_cache" "微信图片缓存"
+        fi
+      fi
+    done < <(find "$wechat_app_support" -type d \( -name "Image" -o -name "Img" -o -name "avatar" \) -maxdepth 6 2>/dev/null)
+  fi
+
+  # 检查官网下载版微信（非 App Store）
+  local wechat_direct="$HOME/Library/Application Support/com.tencent.xinWeChat"
+  if [[ -z "$found_wechat" && -d "$wechat_direct" ]]; then
+    found_wechat=1
+    info "检测到微信（官网版）"
+    print_size "$wechat_direct" "微信数据目录"
+    # 官网版的缓存路径类似，但可能有所不同
+    local wechat_direct_cache="$HOME/Library/Caches/com.tencent.xinWeChat"
+    if [[ -d "$wechat_direct_cache" ]]; then
+      print_size "$wechat_direct_cache" "微信 Caches"
+      if ask_yes "清理微信 Caches？" "y"; then
+        remove_dir_contents_noask "$wechat_direct_cache" "微信 Caches"
+      fi
+    fi
+  fi
+
+  if (( ! found_wechat )); then
+    muted "未检测到微信安装。"
+  fi
+
+  print ""
+
+  # ---- Telegram ----
+  # Telegram 同样有两种安装方式
+  local tg_app_support="$HOME/Library/Containers/org.telegram.desktop/Data/Library/Application Support/Telegram Desktop"
+  local tg_cache="$HOME/Library/Containers/org.telegram.desktop/Data/Library/Caches"
+  local tg_direct="$HOME/Library/Application Support/Telegram Desktop"
+  local tg_direct_cache="$HOME/Library/Caches/Telegram Desktop"
+
+  # 检查 App Store 版
+  if [[ -d "$tg_app_support" ]]; then
+    found_telegram=1
+    info "检测到 Telegram（App Store 版）"
+
+    print_size "$HOME/Library/Containers/org.telegram.desktop" "Telegram 总占用"
+    print ""
+
+    if [[ -d "$tg_cache" ]]; then
+      print_size "$tg_cache" "Telegram Caches"
+      if ask_yes "清理 Telegram Caches 目录内容？" "y"; then
+        remove_dir_contents_noask "$tg_cache" "Telegram Caches"
+      fi
+    fi
+
+    # Telegram 的临时下载文件
+    local tg_downloads="$tg_app_support/downloads"
+    if [[ -d "$tg_downloads" ]]; then
+      print_size "$tg_downloads" "Telegram 下载文件"
+      if ask_yes "清理 Telegram 下载文件目录？" "n"; then
+        remove_dir_contents_noask "$tg_downloads" "Telegram 下载文件"
+      fi
+    fi
+  fi
+
+  # 检查官网版 Telegram
+  if [[ -z "$found_telegram" && -d "$tg_direct" ]]; then
+    found_telegram=1
+    info "检测到 Telegram（官网版）"
+    print_size "$tg_direct" "Telegram 数据目录"
+
+    if [[ -d "$tg_direct_cache" ]]; then
+      print_size "$tg_direct_cache" "Telegram Caches"
+      if ask_yes "清理 Telegram Caches？" "y"; then
+        remove_dir_contents_noask "$tg_direct_cache" "Telegram Caches"
+      fi
+    fi
+  fi
+
+  # 也检查 Group Containers 中的 Telegram 共享数据
+  local tg_group
+  local tg_group_found=0
+  for tg_group in "$HOME/Library/Group Containers"/*.telegram*/; do
+    if [[ -d "$tg_group" ]]; then
+      tg_group_found=1
+      print_size "$tg_group" "Telegram Group Container"
+      # Group Container 中的缓存
+      local tg_group_cache="$tg_group/Library/Caches"
+      if [[ -d "$tg_group_cache" ]]; then
+        if ask_yes "清理 Telegram Group Container 缓存？" "n"; then
+          remove_dir_contents_noask "$tg_group_cache" "Telegram Group 缓存"
+        fi
+      fi
+    fi
+  done
+
+  if (( ! found_telegram && ! tg_group_found )); then
+    muted "未检测到 Telegram 安装。"
+  fi
+
+  if (( ! found_wechat && ! found_telegram && ! tg_group_found )); then
+    warn "未检测到微信或 Telegram。"
+  fi
+}
+
+#===============================================================================
+# 8. scan_space_usage — 扫描常见空间占用
+#===============================================================================
+# 纯诊断功能：遍历常见的大目录，显示各自占用的磁盘空间。
+# 不执行任何删除操作，仅帮助用户了解空间分布。
+scan_space_usage() {
+  section "常见占用扫描"
+  show_disk_space
+
+  print ""
+  # 用户目录中的常见大项
+  print_size "$HOME/Downloads" "Downloads"
+  print_size "$HOME/Movies" "Movies"
+  print_size "$HOME/Library/Caches" "用户 Caches"
+  print_size "$HOME/Library/Application Support" "Application Support"
+  print_size "$HOME/Library/Containers" "Containers"
+  # 开发工具相关目录
+  print_size "$HOME/Library/Developer/Xcode" "Xcode"
+  print_size "$HOME/Library/Developer/CoreSimulator" "CoreSimulator"
+  print_size "$HOME/Library/Developer/Xcode/Archives" "Xcode Archives"
+  print_size "$HOME/.gradle" "Gradle"
+  print_size "$HOME/.m2" "Maven"
+  print_size "$HOME/Library/Android" "Android"
+
+  # 即时通讯应用
+  print ""
+  muted "--- 即时通讯 ---"
+  [[ -d "$HOME/Library/Containers/com.tencent.xinWeChat" ]] && print_size "$HOME/Library/Containers/com.tencent.xinWeChat" "微信 (App Store)"
+  [[ -d "$HOME/Library/Application Support/com.tencent.xinWeChat" ]] && print_size "$HOME/Library/Application Support/com.tencent.xinWeChat" "微信 (官网版)"
+  [[ -d "$HOME/Library/Containers/org.telegram.desktop" ]] && print_size "$HOME/Library/Containers/org.telegram.desktop" "Telegram (App Store)"
+  [[ -d "$HOME/Library/Application Support/Telegram Desktop" ]] && print_size "$HOME/Library/Application Support/Telegram Desktop" "Telegram (官网版)"
+
+  # Homebrew 缓存
+  if has_cmd brew; then
+    local cache_path
+    cache_path="$(brew --cache 2>/dev/null)"
+    [[ -n "$cache_path" ]] && print_size "$cache_path" "Homebrew cache"
+  fi
+
+  # Docker 磁盘占用
+  if has_cmd docker; then
+    print ""
+    info "Docker 占用："
+    run_cmd docker system df
+  fi
+}
+
+#===============================================================================
+# 9. open_manual_cleanup_locations — 手动检查高风险目录
+#===============================================================================
+# 这些目录可能包含重要的个人数据，脚本不会自动删除它们。
+# 此函数仅帮助用户用 Finder 打开这些位置，让用户自行判断和清理。
+open_manual_cleanup_locations() {
+  section "手动检查位置"
+  warn "这些目录可能包含重要数据。脚本只帮你打开 Finder，不自动删除。"
+
+  local -a paths
+  paths=(
+    "$HOME/Downloads"                          # 下载目录
+    "$HOME/Movies"                              # 影片目录（可能包含录屏）
+    "$HOME/Library/Application Support"         # 应用支持文件
+    "$HOME/Library/Containers"                  # 沙盒应用容器
+    "$HOME/Library/Developer/Xcode/Archives"    # Xcode 归档
+  )
+
+  # 列出存在的目录路径
+  for path in "${paths[@]}"; do
+    [[ -e "$path" ]] && muted "$path"
+  done
+
+  # 可选：用 Finder 打开这些目录
+  if has_cmd open && ask_yes "在 Finder 中打开这些目录？" "n"; then
+    for path in "${paths[@]}"; do
+      [[ -e "$path" ]] && run_cmd open "$path"
+    done
+  fi
+}
+
+#===============================================================================
+# a. regular_cleanup_bundle — 全部常规清理套餐
+#===============================================================================
+# 一键执行多个安全清理模块：快速安全清理 + Homebrew + Node + Swift/iOS。
+# 每个模块内部仍有各自的确认步骤，高风险项（如 Docker volumes）需额外确认。
+regular_cleanup_bundle() {
+  section "全部常规清理"
+  info "会依次执行相对安全的常规清理；高风险项仍会单独确认。"
+
+  if ! ask_yes "继续？" "y"; then
+    return 0
+  fi
+
+  # 依次执行各清理模块
+  safe_quick_cleanup
+  clean_homebrew
+  clean_node
+  clean_swift_ios_deps
+
+  # Docker 清理是可选的高风险项
+  if has_cmd docker && ask_yes "进入 Docker 清理菜单？" "n"; then
+    clean_docker
+  fi
+}
+
+#===============================================================================
+# UI 函数：标题和菜单
+#===============================================================================
+
+# show_header — 显示脚本标题栏
+# 包含应用名称、版本、日志路径和 dry-run 状态
+show_header() {
+  clear 2>/dev/null    # 清屏，让菜单更清晰
+  print -r -- "${BOLD}${APP_NAME} ${VERSION}${RESET}"
+  print -r -- "面向 macOS 开发者的保守清理脚本"
+  print -r -- "日志：$LOG_FILE"
+  if (( DRY_RUN )); then
+    warn "当前是 dry-run 模式：只预览，不删除。"
+  fi
+  line
+}
+
+# show_menu — 显示交互式菜单
+# 用户输入对应数字/字母选择要执行的操作
+show_menu() {
+  print ""
+  print -r -- "请选择："
+  print -r -- "  1) 快速安全清理（推荐）"
+  print -r -- "  2) Xcode / Simulator 清理"
+  print -r -- "  3) Homebrew 清理"
+  print -r -- "  4) Docker 清理"
+  print -r -- "  5) Node / 前端清理"
+  print -r -- "  6) Swift / iOS 依赖缓存清理"
+  print -r -- "  7) Python / Ruby / Java / Android 清理"
+  print -r -- "  8) 扫描常见空间占用"
+  print -r -- "  9) 打开高风险目录，手动检查"
+  print -r -- "  0) 微信 / Telegram 缓存清理"
+  print -r -- "  a) 全部常规清理"
+  print -r -- "  d) 切换 dry-run 模式"
+  print -r -- "  q) 退出"
+  print ""
+}
+
+#===============================================================================
+# 命令行参数解析
+#===============================================================================
+
+# parse_args — 解析脚本的命令行参数
+# 支持的参数：
+#   --dry-run, -n   启用预览模式（只打印命令，不执行删除）
+#   --help, -h      显示帮助信息并退出
+parse_args() {
+  while (( $# > 0 )); do
+    case "$1" in
+      --dry-run|-n)
+        DRY_RUN=1
+        shift
+        ;;
+      --help|-h)
+        print -r -- "用法：zsh mac-dev-clean.zsh [--dry-run]"
+        print -r -- "  --dry-run, -n  只预览命令，不执行删除"
+        exit 0
+        ;;
+      *)
+        warn "未知参数：$1"
+        shift
+        ;;
+    esac
+  done
+}
+
+#===============================================================================
+# 主函数：程序入口
+#===============================================================================
+
+# main — 脚本的主入口点
+# 1. 解析命令行参数
+# 2. 设置 Ctrl+C 信号处理（优雅退出）
+# 3. 进入交互式菜单循环，直到用户选择退出
+main() {
+  parse_args "$@"
+
+  # 捕获 Ctrl+C (SIGINT)，打印取消信息后退出
+  trap 'print "\n已取消。"; exit 130' INT
+
+  # 主循环：显示菜单 → 读取选择 → 执行操作 → 暂停 → 重复
+  while true; do
+    show_header
+    show_disk_space
+    show_menu
+
+    local choice
+    read "choice?输入选项："
+
+    # 使用 ${choice:l} 将输入转为小写，支持大小写不敏感的匹配
+    case "${choice:l}" in
+      1) safe_quick_cleanup; pause_enter ;;
+      2) clean_xcode; pause_enter ;;
+      3) clean_homebrew; pause_enter ;;
+      4) clean_docker; pause_enter ;;
+      5) clean_node; pause_enter ;;
+      6) clean_swift_ios_deps; pause_enter ;;
+      7) clean_python_ruby_java_android; pause_enter ;;
+      8) scan_space_usage; pause_enter ;;
+      9) open_manual_cleanup_locations; pause_enter ;;
+      0) clean_messaging_apps; pause_enter ;;
+      a) regular_cleanup_bundle; pause_enter ;;
+      d)
+        # 切换 dry-run 模式：开 ↔ 关
+        if (( DRY_RUN )); then
+          DRY_RUN=0
+          ok "dry-run 已关闭。"
+        else
+          DRY_RUN=1
+          ok "dry-run 已开启。"
+        fi
+        pause_enter
+        ;;
+      q|quit|exit|0)
+        # 退出脚本
+        print ""
+        ok "结束。日志保存在：$LOG_FILE"
+        exit 0
+        ;;
+      *)
+        warn "未知选项。"
+        pause_enter
+        ;;
+    esac
+  done
+}
+
+# 脚本入口：调用 main 并传递所有命令行参数
+main "$@"
