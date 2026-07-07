@@ -119,7 +119,7 @@ section() {
 pause_enter() {
   local dummy
   print ""
-  read "dummy?按回车继续..."
+  read "dummy?按回车继续..." </dev/tty
 }
 
 # ask_yes — 显示 yes/no 提示并读取用户输入
@@ -141,7 +141,7 @@ ask_yes() {
   fi
 
   while true; do
-    read "answer?$prompt [$suffix] "
+    read "answer?$prompt [$suffix] " </dev/tty
     answer="${answer:-$default}"
     case "${answer:l}" in
       y|yes|是|好|好的) return 0 ;;
@@ -163,7 +163,7 @@ ask_type_to_confirm() {
   local prompt="$2"
   local answer
   warn "$prompt"
-  read "answer?请输入 '$phrase' 继续："
+  read "answer?请输入 '$phrase' 继续：" </dev/tty
   [[ "$answer" == "$phrase" ]]
 }
 
@@ -249,14 +249,14 @@ run_cmd() {
   # 执行命令，stdout 和 stderr 合并后同时输出到终端和日志
   "$@" 2>&1 | tee -a "$LOG_FILE"
   # 使用 pipestatus 获取管道中第一个命令（即实际命令）的退出码
-  local status=${pipestatus[1]}
+  local exit_code=${pipestatus[1]}
 
-  if (( status == 0 )); then
+  if (( exit_code == 0 )); then
     ok "完成"
   else
-    warn "命令返回非 0 状态：$status"
+    warn "命令返回非 0 状态：$exit_code"
   fi
-  return $status
+  return $exit_code
 }
 
 # show_disk_space — 显示当前磁盘使用情况
@@ -277,8 +277,10 @@ print_size() {
   local size
 
   if [[ -e "$path" || -L "$path" ]]; then
-    # du -sh 计算路径的总大小，awk 只取第一列（大小数值）
-    size="$(du -sh "$path" 2>/dev/null | awk '{print $1}')"
+    # du -sh 输出格式为 "大小\t路径"，用 zsh 参数扩展截取第一列
+    local du_out
+    du_out="$(du -sh "$path" 2>/dev/null)"
+    size="${du_out%%$'\t'*}"
     [[ -z "$size" ]] && size="无法读取"
     muted "$label: $size"
     muted "路径: $path"
@@ -1185,6 +1187,7 @@ regular_cleanup_bundle() {
   clean_homebrew
   clean_node
   clean_swift_ios_deps
+  clean_messaging_apps
 
   # Docker 清理是可选的高风险项
   if has_cmd docker && ask_yes "进入 Docker 清理菜单？" "n"; then
