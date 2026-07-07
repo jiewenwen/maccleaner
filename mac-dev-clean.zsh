@@ -6,7 +6,8 @@
 # 功能概述：
 #   一款面向 macOS 开发者的交互式磁盘清理工具，支持多种开发环境的缓存和
 #   临时文件清理，包括 Xcode、Homebrew、Docker、Node.js、Swift/iOS、
-#   Python、Ruby、Java/Android 等。
+#   Python/Ruby/Java/Android、Go/Rust/Flutter、编辑器/IDE、系统缓存/日志、
+#   即时通讯缓存等。
 #
 # 设计原则：
 #   1. 零 sudo：所有操作均在用户权限下完成，不触碰系统文件。
@@ -34,7 +35,7 @@ setopt NO_NOMATCH
 
 # ---- 脚本元信息 ----
 APP_NAME="Mac Dev Cleaner"
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 # ---- 日志配置 ----
 # 所有日志文件存放在 ~/Library/Logs/ 下，按时间戳命名
@@ -405,6 +406,7 @@ remove_path_interactive() {
 #   - SwiftPM 缓存
 #   - 可选：Docker build cache
 # 不会触碰：Docker volumes、Xcode Archives、Downloads、个人文件
+# 提示：iOS DeviceSupport 旧版本符号文件请在菜单 9（编辑器 & IDE 缓存）中清理
 safe_quick_cleanup() {
   section "快速安全清理"
   info "将清理：Xcode DerivedData、Xcode ModuleCache、不可用模拟器、Homebrew 旧包、常见包管理器缓存。"
@@ -938,7 +940,7 @@ clean_python_ruby_java_android() {
 }
 
 #===============================================================================
-# 0. clean_messaging_apps — 微信 / Telegram 缓存清理
+# a. clean_messaging_apps — 微信 / Telegram 缓存清理
 #===============================================================================
 # 清理常见即时通讯应用的缓存文件，包括图片、视频、文件等缓存。
 # 不会删除聊天记录数据库，只清理可重新下载的缓存文件。
@@ -999,7 +1001,7 @@ clean_messaging_apps() {
 
   # 检查官网下载版微信（非 App Store）
   local wechat_direct="$HOME/Library/Application Support/com.tencent.xinWeChat"
-  if [[ -z "$found_wechat" && -d "$wechat_direct" ]]; then
+  if (( ! found_wechat )) && [[ -d "$wechat_direct" ]]; then
     found_wechat=1
     info "检测到微信（官网版）"
     print_size "$wechat_direct" "微信数据目录"
@@ -1052,7 +1054,7 @@ clean_messaging_apps() {
   fi
 
   # 检查官网版 Telegram
-  if [[ -z "$found_telegram" && -d "$tg_direct" ]]; then
+  if (( ! found_telegram )) && [[ -d "$tg_direct" ]]; then
     found_telegram=1
     info "检测到 Telegram（官网版）"
     print_size "$tg_direct" "Telegram 数据目录"
@@ -1092,7 +1094,455 @@ clean_messaging_apps() {
 }
 
 #===============================================================================
-# 8. scan_space_usage — 扫描常见空间占用
+# 8. clean_go_rust_flutter — Go / Rust / Flutter 缓存清理
+#===============================================================================
+# 清理 Go module cache、build cache、Cargo registry、Dart/Flutter pub cache、
+# Conda 包缓存等语言生态的依赖和编译缓存。
+# 这些缓存均可通过各自的包管理器重新下载或重建。
+clean_go_rust_flutter() {
+  section "Go / Rust / Flutter 缓存清理"
+
+  local found_any=0
+
+  # ---- Go ----
+  # Go module cache：下载的模块源码和编译缓存
+  # 通常在 ~/go/pkg/mod，也可能在 GOPATH 下
+  local go_mod_cache="${GOPATH:-$HOME/go}/pkg/mod"
+  if [[ -d "$go_mod_cache" ]]; then
+    found_any=1
+    print_size "$go_mod_cache" "Go module cache"
+    info "Go module cache 存储下载的模块源码。删除后下次 go build 会重新下载。"
+    if ask_yes "清理 Go module cache？" "n"; then
+      remove_dir_contents_noask "$go_mod_cache" "Go module cache"
+    fi
+  fi
+
+  # Go build cache：编译产物缓存
+  local go_build_cache="$HOME/Library/Caches/go-build"
+  if [[ -d "$go_build_cache" ]]; then
+    found_any=1
+    print_size "$go_build_cache" "Go build cache"
+    if ask_yes "清理 Go build cache？下次编译会稍慢。" "y"; then
+      remove_dir_contents_noask "$go_build_cache" "Go build cache"
+    fi
+  fi
+
+  # 也尝试用 go 命令清理
+  if has_cmd go; then
+    if ask_yes "执行 go clean -cache -modcache？清理所有 Go 缓存。" "n"; then
+      run_cmd go clean -cache -modcache
+    fi
+  fi
+
+  # ---- Rust / Cargo ----
+  local cargo_reg="$HOME/.cargo/registry"
+  if [[ -d "$cargo_reg" ]]; then
+    found_any=1
+    print_size "$cargo_reg" "Cargo registry cache"
+    info "Cargo registry cache 存储 crate 索引和下载的包。cargo build 时会自动重新下载。"
+    if ask_yes "清理 Cargo registry cache？" "n"; then
+      remove_dir_contents_noask "$cargo_reg" "Cargo registry cache"
+    fi
+  fi
+
+  local cargo_git="$HOME/.cargo/git"
+  if [[ -d "$cargo_git" ]]; then
+    found_any=1
+    print_size "$cargo_git" "Cargo git checkouts"
+    if ask_yes "清理 Cargo git checkouts？" "n"; then
+      remove_dir_contents_noask "$cargo_git" "Cargo git checkouts"
+    fi
+  fi
+
+  # ---- Dart / Flutter ----
+  local pub_cache="$HOME/.pub-cache"
+  local flutter_pub_cache
+  if has_cmd flutter; then
+    # flutter pub cache list 在某些版本可能不可用，加超时保护
+    flutter_pub_cache="$(timeout 5 flutter pub cache list 2>/dev/null | head -n 1)"
+  fi
+  # 如果 flutter 命令不可用或超时，使用默认路径
+  [[ -z "$flutter_pub_cache" ]] && flutter_pub_cache="$HOME/.pub-cache"
+
+  if [[ -d "$flutter_pub_cache" ]]; then
+    found_any=1
+    print_size "$flutter_pub_cache" "Dart/Flutter pub cache"
+    info "pub cache 存储 Dart/Flutter 包。flutter pub get / dart pub get 可恢复。"
+    if ask_yes "清理 pub cache？" "n"; then
+      if has_cmd dart; then
+        run_cmd dart pub cache clean
+      else
+        remove_dir_contents_noask "$flutter_pub_cache" "pub cache"
+      fi
+    fi
+  fi
+
+  # ---- Conda / Miniconda / Anaconda ----
+  if has_cmd conda; then
+    found_any=1
+    print ""
+    info "Conda 清理选项："
+    muted "  conda clean --packages   - 删除未使用的包缓存"
+    muted "  conda clean --tarballs   - 删除下载的 tarball"
+    muted "  conda clean --index-cache - 删除索引缓存"
+    if ask_yes "执行 conda clean --all？清理以上所有。" "n"; then
+      run_cmd conda clean --all -y
+    fi
+  fi
+
+  # 手动检查常见 conda 路径（即使 conda 命令不可用）
+  local -a conda_pkg_dirs
+  conda_pkg_dirs=(
+    "$HOME/miniconda3/pkgs"
+    "$HOME/anaconda3/pkgs"
+    "$HOME/miniforge3/pkgs"
+    "$HOME/mambaforge/pkgs"
+    "$HOME/opt/miniconda3/pkgs"
+  )
+  for pkg_dir in "${conda_pkg_dirs[@]}"; do
+    if [[ -d "$pkg_dir" ]]; then
+      found_any=1
+      print_size "$pkg_dir" "Conda 包缓存"
+      info "这些是 conda 下载的包文件。清理后仍可 conda install 重新下载。"
+      if ask_yes "清理此 conda 包缓存目录？" "n"; then
+        remove_dir_contents_noask "$pkg_dir" "Conda 包缓存"
+      fi
+    fi
+  done
+
+  if (( ! found_any )); then
+    muted "未检测到 Go / Rust / Flutter / Conda 缓存。"
+  fi
+}
+
+#===============================================================================
+# 9. clean_editor_ide_caches — 编辑器 & IDE 缓存清理
+#===============================================================================
+# 清理 VS Code、JetBrains IDE、Xcode 附属缓存等编辑器/IDE 的缓存文件。
+# 这些缓存均可安全删除，编辑器会自动重建。
+clean_editor_ide_caches() {
+  section "编辑器 & IDE 缓存清理"
+
+  local found_any=0
+
+  # ---- VS Code ----
+  local vscode_base="$HOME/Library/Application Support/Code"
+  if [[ -d "$vscode_base" ]]; then
+    found_any=1
+    info "检测到 VS Code"
+
+    # CachedData：编辑器缓存数据
+    remove_dir_contents_interactive "$vscode_base/CachedData" "VS Code CachedData" "y"
+    # Cache：运行时缓存
+    remove_dir_contents_interactive "$vscode_base/Cache" "VS Code Cache" "y"
+    # CachedExtensions：扩展缓存
+    remove_dir_contents_interactive "$vscode_base/CachedExtensions" "VS Code CachedExtensions" "y"
+    # CachedExtensionVSIXs：扩展安装包缓存
+    remove_dir_contents_interactive "$vscode_base/CachedExtensionVSIXs" "VS Code 扩展安装包缓存" "y"
+
+    # Code - Insiders 版本
+    local vscode_insiders="$HOME/Library/Application Support/Code - Insiders"
+    if [[ -d "$vscode_insiders" ]]; then
+      info "也检测到 VS Code Insiders"
+      remove_dir_contents_interactive "$vscode_insiders/CachedData" "VS Code Insiders CachedData" "y"
+      remove_dir_contents_interactive "$vscode_insiders/Cache" "VS Code Insiders Cache" "y"
+      remove_dir_contents_interactive "$vscode_insiders/CachedExtensions" "VS Code Insiders CachedExtensions" "y"
+      remove_dir_contents_interactive "$vscode_insiders/CachedExtensionVSIXs" "VS Code Insiders 扩展安装包缓存" "y"
+    fi
+
+    # Cursor (基于 VS Code)
+    local cursor_base="$HOME/Library/Application Support/Cursor"
+    if [[ -d "$cursor_base" ]]; then
+      info "也检测到 Cursor"
+      remove_dir_contents_interactive "$cursor_base/CachedData" "Cursor CachedData" "y"
+      remove_dir_contents_interactive "$cursor_base/Cache" "Cursor Cache" "y"
+      remove_dir_contents_interactive "$cursor_base/CachedExtensions" "Cursor CachedExtensions" "y"
+    fi
+  else
+    muted "未检测到 VS Code。"
+  fi
+
+  # ---- JetBrains IDE ----
+  local jb_caches="$HOME/Library/Caches/JetBrains"
+  if [[ -d "$jb_caches" ]]; then
+    found_any=1
+    print ""
+    info "检测到 JetBrains IDE 缓存目录"
+    print_size "$jb_caches" "JetBrains 缓存总目录"
+
+    # 列出各 IDE 的缓存子目录
+    local jb_sub
+    for jb_sub in "$jb_caches"/*(/); do
+      local jb_name="${jb_sub:t}"
+      print_size "$jb_sub" "  $jb_name"
+    done
+
+    warn "JetBrains IDE 缓存包括索引、编译缓存等。删除后 IDE 需要重建索引，首次启动会变慢。"
+    if ask_yes "清理 JetBrains IDE 缓存？不会影响项目配置和许可证。" "n"; then
+      if ask_type_to_confirm "DELETE JETBRAINS CACHES" "确认要清理所有 JetBrains IDE 缓存？"; then
+        remove_dir_contents_noask "$jb_caches" "JetBrains 缓存"
+      else
+        muted "确认文字不匹配，跳过 JetBrains 缓存。"
+      fi
+    else
+      muted "跳过 JetBrains 缓存。"
+    fi
+  else
+    muted "未检测到 JetBrains IDE 缓存。"
+  fi
+
+  # ---- Xcode 附加缓存 ----
+  print ""
+
+  # iOS DeviceSupport：真机调试符号文件
+  # 每个 iOS 版本约 2-5GB，旧版本可安全删除
+  local ios_ds="$HOME/Library/Developer/Xcode/iOS DeviceSupport"
+  if [[ -d "$ios_ds" ]]; then
+    found_any=1
+    print_size "$ios_ds" "iOS DeviceSupport（真机调试符号）"
+    info "每个 iOS 版本的符号文件约 2-5GB。Xcode 重连设备时会自动下载当前版本符号。"
+    info "旧 iOS 版本的符号文件通常可以安全删除。"
+
+    # 列出各版本
+    local ds_ver
+    for ds_ver in "$ios_ds"/*(/); do
+      local ver_name="${ds_ver:t}"
+      print_size "$ds_ver" "  iOS $ver_name"
+    done
+
+    if ask_yes "清理 iOS DeviceSupport？可以选择性删除旧版本。" "n"; then
+      # 让用户选择：删除所有还是选择性
+      print ""
+      muted "a) 删除所有 iOS DeviceSupport"
+      muted "b) 只删除旧版本（保留最近 2 个版本）"
+      muted "c) 跳过"
+      local ds_choice
+      read "ds_choice?请选择 [a/b/c] "
+      case "${ds_choice:l}" in
+        a)
+          remove_dir_contents_noask "$ios_ds" "iOS DeviceSupport（全部）"
+          ;;
+        b)
+          # 按名称排序，保留最近 2 个版本
+          local -a versions
+          local v
+          for v in "$ios_ds"/*(/); do
+            versions+=("${v:t}")
+          done
+          # 按版本号排序（简单字符串排序，数字版本号效果尚可）
+          local sorted_versions
+          sorted_versions=(${(On)versions})
+          local keep_count=2
+          local skip=0
+          for v in "${sorted_versions[@]}"; do
+            if (( skip < keep_count )); then
+              muted "保留：iOS $v"
+              skip=$((skip + 1))
+            else
+              local del_path="$ios_ds/$v"
+              print_size "$del_path" "删除 iOS $v"
+              if ask_yes "确认删除 iOS $v DeviceSupport？" "y"; then
+                remove_path_noask "$del_path" "iOS $v DeviceSupport"
+              fi
+            fi
+          done
+          ;;
+        *)
+          muted "跳过 iOS DeviceSupport。"
+          ;;
+      esac
+    fi
+  fi
+
+  # Xcode Previews 缓存
+  local xcode_previews="$HOME/Library/Developer/Xcode/UserData/Previews"
+  if [[ -d "$xcode_previews" ]]; then
+    found_any=1
+    print_size "$xcode_previews" "Xcode Previews 缓存"
+    if ask_yes "清理 Xcode Previews 缓存？" "y"; then
+      remove_dir_contents_noask "$xcode_previews" "Xcode Previews 缓存"
+    fi
+  fi
+
+  if (( ! found_any )); then
+    muted "未检测到常见编辑器/IDE 缓存。"
+  fi
+}
+
+#===============================================================================
+# 0. clean_system_caches_logs — 系统缓存 & 日志清理
+#===============================================================================
+# 清理 macOS 用户空间缓存、应用日志、浏览器缓存、Quick Look 缓存等。
+# 这些缓存均可安全删除，系统和应用会自动重建。
+# 同时显示 iOS 备份等大目录供用户手动处理。
+clean_system_caches_logs() {
+  section "系统缓存 & 日志清理"
+  info "清理用户缓存、应用日志、浏览器缓存等。均为可安全重建的数据。"
+  warn "个人数据（如 iOS 备份、Mail 下载）只会显示大小，不会自动删除。"
+
+  # ---- ~/Library/Caches 智能清理 ----
+  local caches_dir="$HOME/Library/Caches"
+  if [[ -d "$caches_dir" ]]; then
+    print_size "$caches_dir" "用户 Caches 总目录"
+    print ""
+    info "以下是 ~/Library/Caches 中占用较大的子目录（前 20 个）："
+
+    # 列出占用最大的子目录
+    local -a cache_items
+    local cache_line cache_size cache_path
+    while IFS=$'\t' read -r cache_size cache_path; do
+      cache_items+=("$cache_size|$cache_path")
+    done < <(du -sh "$caches_dir"/*(/N) 2>/dev/null | sort -hr | head -20)
+
+    if (( ${#cache_items[@]} > 0 )); then
+      local idx=1
+      for cache_line in "${cache_items[@]}"; do
+        cache_size="${cache_line%%|*}"
+        cache_path="${cache_line##*|}"
+        muted "  $idx) $cache_size  ${cache_path:t}"
+        idx=$((idx + 1))
+      done
+    fi
+
+    print ""
+    warn "以上缓存均可安全删除。应用下次启动时会自动重建。"
+    warn "建议保留当前正在使用的应用的缓存，避免影响工作。"
+
+    if ask_yes "清理 ~/Library/Caches 全部内容？" "n"; then
+      if ask_type_to_confirm "CLEAR CACHES" "确认要清空 ~/Library/Caches 全部内容？应用重启后缓存会自动重建。"; then
+        remove_dir_contents_noask "$caches_dir" "用户 Caches"
+      else
+        muted "确认文字不匹配，跳过 Caches 清理。"
+      fi
+    else
+      muted "跳过 Caches 清理。"
+    fi
+  fi
+
+  # ---- 日志文件 ----
+  print ""
+  local logs_dir="$HOME/Library/Logs"
+  if [[ -d "$logs_dir" ]]; then
+    print_size "$logs_dir" "用户 Logs 目录"
+    info "包括应用日志、DiagnosticReports（crash 报告）、spin dump 等。"
+    info "这些是纯诊断文件，删除不影响任何应用功能。"
+
+    if ask_yes "清理 ~/Library/Logs 内容？" "n"; then
+      remove_dir_contents_noask "$logs_dir" "用户 Logs"
+    else
+      muted "跳过 Logs 清理。"
+    fi
+  fi
+
+  # ---- Quick Look 缩略图缓存 ----
+  print ""
+  local ql_cache
+  # Quick Look 缓存位置因 macOS 版本而异，尝试多个可能路径
+  local -a ql_paths
+  local darwin_cache_dir
+  darwin_cache_dir="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)"
+  ql_paths=(
+    "${darwin_cache_dir}com.apple.QuickLook.thumbnailcache"
+    "$HOME/Library/Caches/com.apple.QuickLook.thumbnailcache"
+    "${TMPDIR%/}/../C/com.apple.QuickLook.thumbnailcache"
+  )
+  local ql_found=0
+  for ql_cache in "${ql_paths[@]}"; do
+    if [[ -d "$ql_cache" ]]; then
+      ql_found=1
+      print_size "$ql_cache" "Quick Look 缩略图缓存"
+      if ask_yes "清理 Quick Look 缩略图缓存？系统会自动重建。" "y"; then
+        remove_dir_contents_noask "$ql_cache" "Quick Look 缓存"
+      fi
+      break
+    fi
+  done
+  (( ! ql_found )) && muted "未检测到 Quick Look 缓存目录。"
+
+  # ---- 字体缓存 ----
+  local font_cache="$HOME/Library/Caches/com.apple.FontRegistry"
+  if [[ -d "$font_cache" ]]; then
+    print_size "$font_cache" "字体注册缓存"
+    if ask_yes "清理字体注册缓存？重启后自动重建。" "n"; then
+      remove_dir_contents_noask "$font_cache" "字体缓存"
+    fi
+  fi
+
+  # ---- 浏览器缓存 ----
+  print ""
+  muted "--- 浏览器缓存 ---"
+
+  # Chrome
+  local chrome_cache="$HOME/Library/Caches/Google/Chrome"
+  if [[ -d "$chrome_cache" ]]; then
+    print_size "$chrome_cache" "Chrome 缓存"
+    warn "清理 Chrome 缓存后需重新登录部分网站。"
+    if ask_yes "清理 Chrome 缓存？" "n"; then
+      remove_dir_contents_noask "$chrome_cache" "Chrome 缓存"
+    fi
+  else
+    muted "未检测到 Chrome 缓存。"
+  fi
+
+  # Safari
+  local safari_cache="$HOME/Library/Caches/com.apple.Safari"
+  if [[ -d "$safari_cache" ]]; then
+    print_size "$safari_cache" "Safari 缓存"
+    if ask_yes "清理 Safari 缓存？" "n"; then
+      remove_dir_contents_noask "$safari_cache" "Safari 缓存"
+    fi
+  else
+    muted "未检测到 Safari 缓存。"
+  fi
+
+  # Firefox
+  local ff_cache
+  local ff_profiles="$HOME/Library/Application Support/Firefox/Profiles"
+  if [[ -d "$ff_profiles" ]]; then
+    local ff_found=0
+    while IFS= read -r ff_cache; do
+      if [[ -d "$ff_cache" ]]; then
+        ff_found=1
+        print_size "$ff_cache" "Firefox 缓存"
+        if ask_yes "清理此 Firefox 缓存？" "n"; then
+          remove_dir_contents_noask "$ff_cache" "Firefox 缓存"
+        fi
+      fi
+    done < <(find "$ff_profiles" -type d -name cache2 -maxdepth 3 2>/dev/null)
+    (( ! ff_found )) && muted "未检测到 Firefox 缓存目录。"
+  else
+    muted "未检测到 Firefox。"
+  fi
+
+  # ---- iOS 备份（仅显示，不自动删除）----
+  print ""
+  muted "--- iOS 设备备份 ---"
+  local ios_backup="$HOME/Library/Application Support/MobileSync/Backup"
+  if [[ -d "$ios_backup" ]]; then
+    print_size "$ios_backup" "iOS 设备备份"
+    warn "iOS 备份可能包含重要数据（照片、聊天记录、App 数据等）。"
+    warn "脚本不会自动删除 iOS 备份。"
+    info "如需管理备份，可在 Finder 中：连接 iPhone → 通用 → 管理备份。"
+    if has_cmd open && ask_yes "在 Finder 中打开 iOS 备份目录？" "n"; then
+      run_cmd open "$ios_backup"
+    fi
+  else
+    muted "未检测到 iOS 备份。"
+  fi
+
+  # ---- Mail 下载附件 ----
+  local mail_dl="$HOME/Library/Containers/com.apple.mail/Data/Library/Mail Downloads"
+  if [[ -d "$mail_dl" ]]; then
+    print_size "$mail_dl" "Mail 下载附件"
+    info "Mail 中查看过的附件会缓存在此。删除不影响邮件本身，重新查看时会重新下载。"
+    if ask_yes "清理 Mail 下载附件？" "n"; then
+      remove_dir_contents_noask "$mail_dl" "Mail 下载附件"
+    fi
+  fi
+}
+
+#===============================================================================
+# b. scan_space_usage — 扫描常见空间占用
 #===============================================================================
 # 纯诊断功能：遍历常见的大目录，显示各自占用的磁盘空间。
 # 不执行任何删除操作，仅帮助用户了解空间分布。
@@ -1111,9 +1561,28 @@ scan_space_usage() {
   print_size "$HOME/Library/Developer/Xcode" "Xcode"
   print_size "$HOME/Library/Developer/CoreSimulator" "CoreSimulator"
   print_size "$HOME/Library/Developer/Xcode/Archives" "Xcode Archives"
+  print_size "$HOME/Library/Developer/Xcode/iOS DeviceSupport" "iOS DeviceSupport"
   print_size "$HOME/.gradle" "Gradle"
   print_size "$HOME/.m2" "Maven"
   print_size "$HOME/Library/Android" "Android"
+
+  # 包管理器 / 语言生态
+  print ""
+  muted "--- 语言生态 ---"
+  print_size "${GOPATH:-$HOME/go}/pkg/mod" "Go module cache"
+  print_size "$HOME/.cargo/registry" "Cargo registry"
+  print_size "$HOME/.cargo/git" "Cargo git checkouts"
+  print_size "$HOME/.pub-cache" "Dart/Flutter pub cache"
+  local -a conda_dirs=("$HOME/miniconda3/pkgs" "$HOME/anaconda3/pkgs" "$HOME/miniforge3/pkgs")
+  for cd in "${conda_dirs[@]}"; do
+    [[ -d "$cd" ]] && print_size "$cd" "Conda 包缓存"
+  done
+
+  # 编辑器 / IDE
+  print ""
+  muted "--- 编辑器 & IDE ---"
+  [[ -d "$HOME/Library/Application Support/Code" ]] && print_size "$HOME/Library/Application Support/Code" "VS Code"
+  [[ -d "$HOME/Library/Caches/JetBrains" ]] && print_size "$HOME/Library/Caches/JetBrains" "JetBrains 缓存"
 
   # 即时通讯应用
   print ""
@@ -1122,6 +1591,12 @@ scan_space_usage() {
   [[ -d "$HOME/Library/Application Support/com.tencent.xinWeChat" ]] && print_size "$HOME/Library/Application Support/com.tencent.xinWeChat" "微信 (官网版)"
   [[ -d "$HOME/Library/Containers/org.telegram.desktop" ]] && print_size "$HOME/Library/Containers/org.telegram.desktop" "Telegram (App Store)"
   [[ -d "$HOME/Library/Application Support/Telegram Desktop" ]] && print_size "$HOME/Library/Application Support/Telegram Desktop" "Telegram (官网版)"
+
+  # 系统
+  print ""
+  muted "--- 系统 ---"
+  print_size "$HOME/Library/Logs" "用户 Logs"
+  [[ -d "$HOME/Library/Application Support/MobileSync/Backup" ]] && print_size "$HOME/Library/Application Support/MobileSync/Backup" "iOS 备份"
 
   # Homebrew 缓存
   if has_cmd brew; then
@@ -1139,7 +1614,7 @@ scan_space_usage() {
 }
 
 #===============================================================================
-# 9. open_manual_cleanup_locations — 手动检查高风险目录
+# c. open_manual_cleanup_locations — 手动检查高风险目录
 #===============================================================================
 # 这些目录可能包含重要的个人数据，脚本不会自动删除它们。
 # 此函数仅帮助用户用 Finder 打开这些位置，让用户自行判断和清理。
@@ -1170,9 +1645,10 @@ open_manual_cleanup_locations() {
 }
 
 #===============================================================================
-# a. regular_cleanup_bundle — 全部常规清理套餐
+# d. regular_cleanup_bundle — 全部常规清理套餐
 #===============================================================================
-# 一键执行多个安全清理模块：快速安全清理 + Homebrew + Node + Swift/iOS。
+# 一键执行所有安全清理模块：快速安全清理 + Homebrew + Node + Swift/iOS +
+# Go/Rust/Flutter + 编辑器/IDE + 系统缓存/日志 + 即时通讯。
 # 每个模块内部仍有各自的确认步骤，高风险项（如 Docker volumes）需额外确认。
 regular_cleanup_bundle() {
   section "全部常规清理"
@@ -1182,11 +1658,14 @@ regular_cleanup_bundle() {
     return 0
   fi
 
-  # 依次执行各清理模块
+  # 依次执行各清理模块（覆盖：Xcode、Homebrew、Node、Swift/iOS、Go/Rust/Flutter、编辑器/IDE、系统缓存/日志、即时通讯）
   safe_quick_cleanup
   clean_homebrew
   clean_node
   clean_swift_ios_deps
+  clean_go_rust_flutter
+  clean_editor_ide_caches
+  clean_system_caches_logs
   clean_messaging_apps
 
   # Docker 清理是可选的高风险项
@@ -1224,11 +1703,14 @@ show_menu() {
   print -r -- "  5) Node / 前端清理"
   print -r -- "  6) Swift / iOS 依赖缓存清理"
   print -r -- "  7) Python / Ruby / Java / Android 清理"
-  print -r -- "  8) 扫描常见空间占用"
-  print -r -- "  9) 打开高风险目录，手动检查"
-  print -r -- "  0) 微信 / Telegram 缓存清理"
-  print -r -- "  a) 全部常规清理"
-  print -r -- "  d) 切换 dry-run 模式"
+  print -r -- "  8) Go / Rust / Flutter 清理"
+  print -r -- "  9) 编辑器 & IDE 缓存清理"
+  print -r -- "  0) 系统缓存 & 日志清理"
+  print -r -- "  a) 微信 / Telegram 缓存清理"
+  print -r -- "  b) 扫描常见空间占用"
+  print -r -- "  c) 打开高风险目录，手动检查"
+  print -r -- "  d) 全部常规清理"
+  print -r -- "  e) 切换 dry-run 模式"
   print -r -- "  q) 退出"
   print ""
 }
@@ -1293,11 +1775,14 @@ main() {
       5) clean_node; pause_enter ;;
       6) clean_swift_ios_deps; pause_enter ;;
       7) clean_python_ruby_java_android; pause_enter ;;
-      8) scan_space_usage; pause_enter ;;
-      9) open_manual_cleanup_locations; pause_enter ;;
-      0) clean_messaging_apps; pause_enter ;;
-      a) regular_cleanup_bundle; pause_enter ;;
-      d)
+      8) clean_go_rust_flutter; pause_enter ;;
+      9) clean_editor_ide_caches; pause_enter ;;
+      0) clean_system_caches_logs; pause_enter ;;
+      a) clean_messaging_apps; pause_enter ;;
+      b) scan_space_usage; pause_enter ;;
+      c) open_manual_cleanup_locations; pause_enter ;;
+      d) regular_cleanup_bundle; pause_enter ;;
+      e)
         # 切换 dry-run 模式：开 ↔ 关
         if (( DRY_RUN )); then
           DRY_RUN=0
@@ -1308,7 +1793,7 @@ main() {
         fi
         pause_enter
         ;;
-      q|quit|exit|0)
+      q|quit|exit)
         # 退出脚本
         print ""
         ok "结束。日志保存在：$LOG_FILE"
