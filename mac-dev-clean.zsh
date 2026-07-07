@@ -1158,8 +1158,13 @@ clean_go_rust_flutter() {
   local pub_cache="$HOME/.pub-cache"
   local flutter_pub_cache
   if has_cmd flutter; then
-    # flutter pub cache list 在某些版本可能不可用，加超时保护
-    flutter_pub_cache="$(timeout 5 flutter pub cache list 2>/dev/null | head -n 1)"
+    # flutter pub cache list 在某些版本可能不可用，用子进程+超时保护
+    # macOS 默认无 timeout 命令，用 perl 实现 5 秒超时
+    if has_cmd perl; then
+      flutter_pub_cache="$(perl -e 'alarm 5; exec @ARGV' -- flutter pub cache list 2>/dev/null | head -n 1)"
+    else
+      flutter_pub_cache="$(flutter pub cache list 2>/dev/null | head -n 1)"
+    fi
   fi
   # 如果 flutter 命令不可用或超时，使用默认路径
   [[ -z "$flutter_pub_cache" ]] && flutter_pub_cache="$HOME/.pub-cache"
@@ -1270,9 +1275,9 @@ clean_editor_ide_caches() {
     info "检测到 JetBrains IDE 缓存目录"
     print_size "$jb_caches" "JetBrains 缓存总目录"
 
-    # 列出各 IDE 的缓存子目录
+    # 列出各 IDE 的缓存子目录（(N) 防止空 glob 产生字面量字符串）
     local jb_sub
-    for jb_sub in "$jb_caches"/*(/); do
+    for jb_sub in "$jb_caches"/*(/N); do
       local jb_name="${jb_sub:t}"
       print_size "$jb_sub" "  $jb_name"
     done
@@ -1303,9 +1308,9 @@ clean_editor_ide_caches() {
     info "每个 iOS 版本的符号文件约 2-5GB。Xcode 重连设备时会自动下载当前版本符号。"
     info "旧 iOS 版本的符号文件通常可以安全删除。"
 
-    # 列出各版本
+    # 列出各版本（(N) 防止空 glob 产生字面量字符串）
     local ds_ver
-    for ds_ver in "$ios_ds"/*(/); do
+    for ds_ver in "$ios_ds"/*(/N); do
       local ver_name="${ds_ver:t}"
       print_size "$ds_ver" "  iOS $ver_name"
     done
@@ -1323,10 +1328,10 @@ clean_editor_ide_caches() {
           remove_dir_contents_noask "$ios_ds" "iOS DeviceSupport（全部）"
           ;;
         b)
-          # 按名称排序，保留最近 2 个版本
+          # 按名称排序，保留最近 2 个版本（(N) 防止空 glob 产生字面量字符串）
           local -a versions
           local v
-          for v in "$ios_ds"/*(/); do
+          for v in "$ios_ds"/*(/N); do
             versions+=("${v:t}")
           done
           # 按版本号排序（简单字符串排序，数字版本号效果尚可）
@@ -1428,7 +1433,10 @@ clean_system_caches_logs() {
     info "这些是纯诊断文件，删除不影响任何应用功能。"
 
     if ask_yes "清理 ~/Library/Logs 内容？" "n"; then
-      remove_dir_contents_noask "$logs_dir" "用户 Logs"
+      warn "会跳过本脚本自身的日志文件 ($(basename "$LOG_FILE"))，以免丢失本次运行记录。"
+      # 先删除其他日志，再保留本脚本日志
+      run_cmd find "$logs_dir" -mindepth 1 -maxdepth 1 \( -name 'mac-dev-clean-*.log' -prune \) -o -exec rm -rf {} +
+      warn "脚本自身的日志和所有 mac-dev-clean 历史日志均保留。如需清理请手动删除 ~/Library/Logs/mac-dev-clean-*.log"
     else
       muted "跳过 Logs 清理。"
     fi
