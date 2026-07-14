@@ -1,13 +1,13 @@
 # Mac Dev Cleaner
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-macOS-lightgrey.svg)](https://github.com)
+[![Platform](https://img.shields.io/badge/platform-macOS-lightgrey.svg)](https://www.apple.com/macos/)
 [![Shell](https://img.shields.io/badge/shell-zsh-89e051.svg)](https://www.zsh.org/)
-[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)]()
+[![Version](https://img.shields.io/badge/version-1.2.0-blue.svg)]()
 
 ## 简介
 
-`mac-dev-clean.zsh` 是一款面向 macOS 开发者的交互式磁盘清理工具，覆盖 **13 个清理模块**，支持多种开发环境及系统级的缓存和临时文件清理。所有操作均通过交互菜单完成，无需记忆任何命令。
+`mac-dev-clean.zsh` 是一款面向 macOS 开发者的交互式磁盘清理工具，提供 **11 类清理能力**及空间扫描、Finder 手动检查、组合清理等辅助操作。所有操作均通过交互菜单完成，无需记忆任何命令。
 
 ### 设计原则
 
@@ -18,8 +18,9 @@
 | ⚠️ **高风险二次确认** | 对于不可逆操作，需要手动输入确认短语 |
 | 💬 **交互式操作** | 每个清理动作在执行前都会询问用户 |
 | 📝 **完整日志** | 所有命令及输出均记录到日志文件 |
+| 📊 **执行摘要** | 每次操作后显示命令数、失败数和空间变化 |
 | 👁️ **dry-run 支持** | 可预览将要执行的命令而不实际执行 |
-| 🚫 **路径安全检查** | 内置危险路径黑名单，防止误删系统关键目录 |
+| 🚫 **路径安全检查** | 拦截系统关键目录及其子目录，防止误删 |
 
 ## 快速开始
 
@@ -31,15 +32,20 @@
 ### 运行
 
 ```bash
-# 交互式菜单模式
-zsh mac-dev-clean.zsh
+# 交互式菜单模式（脚本已可执行）
+./mac-dev-clean.zsh
 
 # 预览模式（只显示命令，不执行删除）
-zsh mac-dev-clean.zsh --dry-run
+./mac-dev-clean.zsh --dry-run
 
 # 查看帮助
-zsh mac-dev-clean.zsh --help
+./mac-dev-clean.zsh --help
+
+# 查看版本
+./mac-dev-clean.zsh --version
 ```
+
+如果下载或解压后执行权限丢失，可先运行 `chmod +x mac-dev-clean.zsh`；也可直接使用 `zsh mac-dev-clean.zsh`。
 
 ### 首次使用建议
 
@@ -116,7 +122,7 @@ zsh mac-dev-clean.zsh --help
 - npm cache verify / clean
 - pnpm store prune
 - yarn cache clean
-- 扫描并删除项目中的 `node_modules`（高风险）
+- 扫描项目中的 `node_modules`，可选择“全部删除”或“逐项确认”（高风险）
 
 #### 6. Swift / iOS 依赖缓存清理
 
@@ -137,7 +143,7 @@ zsh mac-dev-clean.zsh --help
 
 - **Go**：module cache（`~/go/pkg/mod`）、build cache（`~/Library/Caches/go-build`），支持 `go clean -cache -modcache`
 - **Rust/Cargo**：registry cache（`~/.cargo/registry`）、git checkouts（`~/.cargo/git`）
-- **Dart/Flutter**：pub cache（`~/.pub-cache`），支持 `dart pub cache clean`
+- **Dart/Flutter**：pub cache（支持 `PUB_CACHE`，默认 `~/.pub-cache`）；新版 SDK 优先提供保守的 `cache gc`，也可选择彻底 `cache clean`
 - **Conda**：包缓存目录（miniconda3/anaconda3/miniforge3），支持 `conda clean --all`
 
 #### 9. 编辑器 & IDE 缓存清理
@@ -163,7 +169,7 @@ zsh mac-dev-clean.zsh --help
 
 - **微信**：清理 Caches、临时消息文件（图片/视频/文件）、头像缩略图缓存
 - **Telegram**：清理 Caches、下载文件目录、Group Container 缓存
-- ⚠️ 不会删除聊天记录数据库，但清理后的媒体文件需重新从服务器下载
+- ⚠️ 不会删除聊天记录数据库；`MessageTemp`/下载目录可能包含仅存本地的媒体，默认不清理
 
 #### b. 扫描常见空间占用
 
@@ -175,23 +181,23 @@ zsh mac-dev-clean.zsh --help
 
 #### d. 全部常规清理
 
-依次执行所有安全清理模块：1 + 3 + 5 + 6 + 8 + 9 + 0 + a。每个模块内部仍有各自的确认步骤，高风险项需单独确认。
+先执行一次快速安全清理，再进入 Python/Ruby/Java/Android、Go/Rust/Flutter、IDE、系统和通讯缓存模块。Homebrew、Node 和 SwiftPM 的基础清理不会重复执行；高风险项仍需单独确认。
 
 ## 日志
 
 每次运行都会在 `~/Library/Logs/` 目录下生成带时间戳的日志文件：
 
 ```
-~/Library/Logs/mac-dev-clean-20260707-143022.log
+~/Library/Logs/mac-dev-clean-20260714-143022-12345.log
 ```
 
-日志记录了所有执行过的命令及其完整输出，方便排查问题。
+文件名包含时间和进程 ID，避免同一秒启动多个实例时互相覆盖。日志记录了所有执行过的命令及其完整输出，方便排查问题。
 
 ## 安全机制
 
 ### 路径黑名单
 
-脚本内置了以下系统关键目录的黑名单，任何删除操作在真正执行前都会经过检查：
+脚本内置了以下系统关键目录的黑名单。这些目录会连同子目录一并拦截；`/Users` 下只允许当前用户 HOME 的子路径，并仅对 macOS 为当前用户分配的临时缓存目录例外放行。
 
 | 黑名单路径 | 说明 |
 |-----------|------|
@@ -207,6 +213,7 @@ zsh mac-dev-clean.zsh --help
 | `/bin` | 系统二进制文件 |
 | `/sbin` | 系统管理二进制文件 |
 | `/opt` | 可选软件包目录 |
+| `/dev`、`/cores`、`/Network`、`/nix` | 设备、转储、网络和 Nix 系统目录 |
 
 ### 确认机制
 
@@ -216,12 +223,26 @@ zsh mac-dev-clean.zsh --help
 | 中风险 | yes/no 确认（默认 no） | Gradle caches 删除、Cargo registry 清理 |
 | 高风险 | 手动输入确认短语 | "DELETE ARCHIVES"、"DELETE DOCKER VOLUMES"、"DELETE JETBRAINS CACHES"、"CLEAR CACHES" |
 
+`dry-run` 中不会执行修改命令，因此会自动跳过高风险确认短语，方便完整预览计划。
+
 ## 项目结构
 
 ```
 .
 ├── mac-dev-clean.zsh    # 主脚本（含完整注释）
-└── README.md            # 本文件
+├── tests/
+│   └── test_mac_dev_clean.zsh  # 安全守卫与删除语义回归测试
+├── README.md            # 使用说明
+└── LICENSE              # MIT 许可证
+```
+
+## 验证
+
+回归测试只会在 macOS 用户临时目录中创建和删除测试数据：
+
+```bash
+zsh -n mac-dev-clean.zsh tests/test_mac_dev_clean.zsh
+zsh tests/test_mac_dev_clean.zsh
 ```
 
 ## 常见问题
@@ -240,7 +261,7 @@ zsh mac-dev-clean.zsh --help
 
 ### Q: 清理 ~/Library/Caches 安全吗？
 
-**安全。** 这是应用级别的缓存目录，所有应用都会在需要时自动重建缓存。脚本会先列出占用最大的子目录，并要求输入确认短语才会执行。
+**通常可以重建，但不建议无差别频繁清空。** 清理前请退出相关应用。脚本会先列出占用最大的子目录，默认不清理，并要求输入确认短语。
 
 ### Q: 删除 node_modules 后怎么办？
 
@@ -255,11 +276,11 @@ zsh mac-dev-clean.zsh --help
 
 ### Q: dry-run 模式安全吗？
 
-**完全安全。** dry-run 模式下脚本只会打印将要执行的命令，不会对系统做任何修改。
+**是的。** dry-run 模式下脚本只执行 `df`/`du` 等只读扫描，修改命令只会打印而不会执行。
 
 ### Q: 清理微信/Telegram 缓存会删除聊天记录吗？
 
-**不会。** 脚本只清理缓存目录（Caches、临时消息文件、缩略图等），不会触碰聊天记录数据库。但清理后聊天中的图片、视频、文件等需要重新从服务器下载才能查看。
+**不会主动触碰聊天数据库。** 普通 Caches 可重建；但 `MessageTemp` 或下载目录可能存在仅保存于本地的媒体，脚本对这些项默认选择“否”。
 
 ### Q: 清理 JetBrains IDE 缓存会影响项目配置吗？
 
@@ -267,7 +288,7 @@ zsh mac-dev-clean.zsh --help
 
 ### Q: 日志文件会一直增长吗？
 
-每次运行生成一个新的日志文件。你可以定期清理 `~/Library/Logs/mac-dev-clean-*.log` 文件，也可以使用菜单 0 的系统日志清理功能。
+每次运行生成一个新的日志文件。菜单 0 会特意保留所有 `mac-dev-clean` 日志，需要时可手动删除 `~/Library/Logs/mac-dev-clean-*.log`。
 
 ## 许可证
 
